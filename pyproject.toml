@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hashmap"
+version = "7.1.0"
+description = "A smart hash type identifier and hashcat helper"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+authors = [{ name = "Xzar" }]
+dependencies = [
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+hashmap = "hashmap:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["hashmap.py", "hashmap_signatures.json"]

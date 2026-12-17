@@ -24,6 +24,7 @@ import argparse
 import base64
 import os
 import math
+import shlex
 from typing import List, Tuple, Dict, Any, Optional, Set, NamedTuple
 from collections import Counter
 
@@ -69,7 +70,7 @@ SHORT_HASH_LENGTH_THRESHOLD: int = (
 
 # --- Dynamic path resolution for the signatures file ---
 try:
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
     SIGNATURES_FILE = os.path.join(SCRIPT_DIR, "hashmap_signatures.json")
 except NameError:
     SIGNATURES_FILE = "hashmap_signatures.json"
@@ -748,7 +749,7 @@ def gen_hashcat_cmd(hash_str: str, best_candidate: Dict) -> str:
     mode = best_candidate.get("hashcat_mode")
     if mode is None:
         return f"# No certain hashcat mode for {best_candidate['name']}. Please verify manually."
-    return f'hashcat -m {mode} -a 0 "{hash_str}" /path/to/wordlist.txt'
+    return f"hashcat -m {mode} -a 0 {shlex.quote(hash_str)} /path/to/wordlist.txt"
 
 
 HELP_TEXT = """hashmap v7.1 — Smart Hash Identifier + Hashcat Helper

@@ -32,7 +32,6 @@ try:
     from rich.console import Console
     from rich.table import Table
     from rich.panel import Panel
-    from rich.markdown import Markdown
 
     RICH_AVAILABLE = True
     console = Console()
@@ -752,47 +751,73 @@ def gen_hashcat_cmd(hash_str: str, best_candidate: Dict) -> str:
     return f'hashcat -m {mode} -a 0 "{hash_str}" /path/to/wordlist.txt'
 
 
-HELP_MD = """
-# hashmap v7.1 — Smart Hash Identifier + Hashcat Helper
+HELP_TEXT = """hashmap v7.1 — Smart Hash Identifier + Hashcat Helper
 
-**Smart Scoring Engine v2 Features:**
-- Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)
-- Layer 2: Base64 binary analysis (decoded byte length detection)
-- Layer 3: Shannon entropy filtering (false positive prevention)
-- Layer 4: Strict length/charset enforcement (no tolerance < 40 chars)
+Smart Scoring Engine v2 Features:
+  * Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)
+  * Layer 2: Base64 binary analysis (decoded byte length detection)
+  * Layer 3: Shannon entropy filtering (false positive prevention)
+  * Layer 4: Strict length/charset enforcement (no tolerance < 40 chars)
 
-**Usage**
-- `hashmap <hash>`
-- `hashmap -f <hash_file>`
-- `cat hashes.txt | hashmap`
+Usage:
+  hashmap <hash>
+  hashmap '$2y$10$...'   Use single quotes '...' for hashes with '$'
+                         (double quotes "..." expand '$' in the shell).
+  hashmap -f <hash_file>
+  cat hashes.txt | hashmap
 
-**Output Options**
-- `--json`             Output in JSON format.
-- `--hashcat-only`     Print only the best hashcat mode (`-m`).
-- `--cmd`              Print a suggested hashcat command.
-- `-k, --top`          Show top K candidates (default: 10).
-- `-v, --verbose`      Show detailed scoring information.
+Output Options:
+  --json                 Output in JSON format.
+  --hashcat-only         Print only the best hashcat mode (-m).
+  --cmd                  Print a suggested hashcat command.
+  -k, --top              Show top K candidates (default: 10).
+  -v, --verbose          Show detailed scoring information.
 
-**Filtering & Accuracy**
-- `--tolerance <%>`    Show all candidates within N% of the top score (default: 15.0).
-- `--strict`           Show only the single best match (overrides tolerance).
-- `--min-weight <N>`   Ignore signatures with a weight lower than N.
+Filtering & Accuracy:
+  --tolerance <%>        Candidates within N% of top score (def: 15.0).
+  --strict               Show only the best match (ignores tolerance).
+  --min-weight <N>       Ignore signatures with weight lower than N.
 """
 
 
 def print_help_and_exit(parser: argparse.ArgumentParser) -> None:
     """Display help message and exit."""
     if RICH_AVAILABLE:
+        help_markup = (
+            "[bold]hashmap v7.1 — Smart Hash Identifier + Hashcat Helper[/bold]\n\n"
+            "[bold yellow]Smart Scoring Engine v2 Features[/bold yellow]\n"
+            "  [cyan]•[/cyan] Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)\n"
+            "  [cyan]•[/cyan] Layer 2: Base64 binary analysis (decoded byte length detection)\n"
+            "  [cyan]•[/cyan] Layer 3: Shannon entropy filtering (false positive prevention)\n"
+            "  [cyan]•[/cyan] Layer 4: Strict length/charset enforcement (no tolerance < 40 chars)\n\n"
+            "[bold yellow]Usage[/bold yellow]\n"
+            "  [bold green]hashmap <hash>[/bold green]\n"
+            "  [bold green]hashmap '$2y$10$...'[/bold green]   Use single quotes '...' for hashes with '$'\n"
+            "                         (double quotes \"...\" expand '$' in the shell).\n"
+            "  [bold green]hashmap -f <hash_file>[/bold green]\n"
+            "  [bold green]cat hashes.txt | hashmap[/bold green]\n\n"
+            "[bold yellow]Output Options[/bold yellow]\n"
+            "  [bold cyan]--json[/bold cyan]                 Output in JSON format.\n"
+            "  [bold cyan]--hashcat-only[/bold cyan]         Print only the best hashcat mode (-m).\n"
+            "  [bold cyan]--cmd[/bold cyan]                  Print a suggested hashcat command.\n"
+            "  [bold cyan]-k, --top[/bold cyan]              Show top K candidates (default: 10).\n"
+            "  [bold cyan]-v, --verbose[/bold cyan]          Show detailed scoring information.\n\n"
+            "[bold yellow]Filtering & Accuracy[/bold yellow]\n"
+            "  [bold cyan]--tolerance <%>[/bold cyan]        Candidates within N% of top score (def: 15.0).\n"
+            "  [bold cyan]--strict[/bold cyan]               Show only the best match (ignores tolerance).\n"
+            "  [bold cyan]--min-weight <N>[/bold cyan]       Ignore signatures with weight lower than N."
+        )
         console.print(
             Panel(
-                Markdown(HELP_MD),
-                title="[bold]hashmap v7.1 — Help[/bold]",
+                help_markup,
+                title="[bold cyan]hashmap v7.1 — Help[/bold cyan]",
                 expand=False,
-                border_style="blue",
+                border_style="cyan",
+                padding=(1, 2),
             )
         )
     else:
-        print(HELP_MD)
+        print(HELP_TEXT)
     sys.exit(0)
 
 

@@ -6,11 +6,11 @@
       32
     ],
     "charset": "hex",
-    "weight": 175,
+    "weight": 185,
     "notes": "MD4",
     "hashcat_mode": 900,
     "salt_position": "none",
-    "priority": 80
+    "priority": 86
   },
   {
     "name": "MD5",
@@ -56,7 +56,7 @@
       56
     ],
     "charset": "hex",
-    "weight": 185,
+    "weight": 190,
     "notes": "SHA2-224",
     "hashcat_mode": 1300,
     "salt_position": "none",
@@ -82,7 +82,7 @@
       96
     ],
     "charset": "hex",
-    "weight": 185,
+    "weight": 190,
     "notes": "SHA2-384",
     "hashcat_mode": 10800,
     "salt_position": "none",
@@ -102,17 +102,30 @@
     "priority": 100
   },
   {
+    "name": "SHA2-512/256",
+    "pattern": "^[0-9a-fA-F]{64}$",
+    "lengths": [
+      64
+    ],
+    "charset": "hex",
+    "weight": 180,
+    "notes": "SHA-512/256 (truncated SHA-512)",
+    "hashcat_mode": null,
+    "salt_position": "none",
+    "priority": 82
+  },
+  {
     "name": "SHA3-224",
     "pattern": "^[0-9a-fA-F]{56}$",
     "lengths": [
       56
     ],
     "charset": "hex",
-    "weight": 170,
+    "weight": 182,
     "notes": "SHA3-224",
     "hashcat_mode": 17300,
     "salt_position": "none",
-    "priority": 80
+    "priority": 86
   },
   {
     "name": "SHA3-256",
@@ -121,11 +134,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 170,
+    "weight": 186,
     "notes": "SHA3-256",
     "hashcat_mode": 17400,
     "salt_position": "none",
-    "priority": 80
+    "priority": 90
   },
   {
     "name": "SHA3-384",
@@ -134,11 +147,11 @@
       96
     ],
     "charset": "hex",
-    "weight": 170,
+    "weight": 182,
     "notes": "SHA3-384",
     "hashcat_mode": 17500,
     "salt_position": "none",
-    "priority": 80
+    "priority": 86
   },
   {
     "name": "SHA3-512",
@@ -147,11 +160,11 @@
       128
     ],
     "charset": "hex",
-    "weight": 170,
+    "weight": 186,
     "notes": "SHA3-512",
     "hashcat_mode": 17600,
     "salt_position": "none",
-    "priority": 80
+    "priority": 90
   },
   {
     "name": "RIPEMD-160",
@@ -160,11 +173,11 @@
       40
     ],
     "charset": "hex",
-    "weight": 175,
+    "weight": 185,
     "notes": "RIPEMD-160",
     "hashcat_mode": 6000,
     "salt_position": "none",
-    "priority": 85
+    "priority": 88
   },
   {
     "name": "RIPEMD-320",
@@ -186,25 +199,24 @@
       64
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 182,
     "notes": "BLAKE2b-256",
     "hashcat_mode": null,
     "salt_position": "none",
-    "priority": 70
+    "priority": 84
   },
   {
     "name": "BLAKE2b-512",
-    "pattern": "^(?:\\$BLAKE2\\$)?[0-9a-fA-F]{128}$",
+    "pattern": "^[0-9a-fA-F]{128}$",
     "lengths": [
-      128,
-      136
+      128
     ],
-    "charset": "",
-    "weight": 175,
+    "charset": "hex",
+    "weight": 185,
     "notes": "BLAKE2b-512",
     "hashcat_mode": 600,
     "salt_position": "none",
-    "priority": 85
+    "priority": 88
   },
   {
     "name": "BLAKE2s-256",
@@ -213,11 +225,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 182,
     "notes": "BLAKE2s-256",
     "hashcat_mode": null,
     "salt_position": "none",
-    "priority": 70
+    "priority": 84
   },
   {
     "name": "GOST R 34.11-2012 (Streebog) 256-bit, big-endian",
@@ -226,11 +238,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 180,
     "notes": "GOST R 34.11-2012 (Streebog) 256-bit, big-endian",
     "hashcat_mode": 11700,
     "salt_position": "none",
-    "priority": 70
+    "priority": 80
   },
   {
     "name": "GOST R 34.11-2012 (Streebog) 512-bit, big-endian",
@@ -239,11 +251,11 @@
       128
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 180,
     "notes": "GOST R 34.11-2012 (Streebog) 512-bit, big-endian",
     "hashcat_mode": 11800,
     "salt_position": "none",
-    "priority": 70
+    "priority": 80
   },
   {
     "name": "GOST R 34.11-94",
@@ -252,11 +264,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 180,
     "notes": "GOST R 34.11-94",
     "hashcat_mode": 6900,
     "salt_position": "none",
-    "priority": 70
+    "priority": 80
   },
   {
     "name": "Half MD5",
@@ -278,11 +290,11 @@
       56
     ],
     "charset": "hex",
-    "weight": 165,
+    "weight": 180,
     "notes": "Keccak-224",
     "hashcat_mode": 17700,
     "salt_position": "none",
-    "priority": 75
+    "priority": 82
   },
   {
     "name": "Keccak-256",
@@ -291,11 +303,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 165,
+    "weight": 184,
     "notes": "Keccak-256",
     "hashcat_mode": 17800,
     "salt_position": "none",
-    "priority": 75
+    "priority": 86
   },
   {
     "name": "Keccak-384",
@@ -304,11 +316,11 @@
       96
     ],
     "charset": "hex",
-    "weight": 165,
+    "weight": 180,
     "notes": "Keccak-384",
     "hashcat_mode": 17900,
     "salt_position": "none",
-    "priority": 75
+    "priority": 82
   },
   {
     "name": "Keccak-512",
@@ -317,11 +329,11 @@
       128
     ],
     "charset": "hex",
-    "weight": 165,
+    "weight": 184,
     "notes": "Keccak-512",
     "hashcat_mode": 18000,
     "salt_position": "none",
-    "priority": 75
+    "priority": 86
   },
   {
     "name": "ShangMi 3 (SM3)",
@@ -330,11 +342,11 @@
       64
     ],
     "charset": "hex",
-    "weight": 160,
+    "weight": 180,
     "notes": "ShangMi 3 (SM3)",
     "hashcat_mode": null,
     "salt_position": "none",
-    "priority": 70
+    "priority": 82
   },
   {
     "name": "Whirlpool",
@@ -343,11 +355,11 @@
       128
     ],
     "charset": "hex",
-    "weight": 175,
+    "weight": 184,
     "notes": "Whirlpool",
     "hashcat_mode": 6100,
     "salt_position": "none",
-    "priority": 85
+    "priority": 86
   },
   {
     "name": "md5(utf16le($pass))",
@@ -1630,7 +1642,7 @@
     ],
     "charset": "",
     "weight": 160,
-    "notes": "CRC32",
+    "notes": "CRC32 — note: 8-char hex is indistinguishable from non-cryptographic hashes (xxHash32, MurmurHash3, FNV-1a 32, Adler-32, Jenkins)",
     "hashcat_mode": 11500,
     "salt_position": "none",
     "priority": 70
@@ -1644,7 +1656,7 @@
     ],
     "charset": "",
     "weight": 160,
-    "notes": "CRC32C",
+    "notes": "CRC32C — note: 8-char hex is indistinguishable from non-cryptographic hashes (xxHash32, MurmurHash3, FNV-1a 32, Adler-32, Jenkins)",
     "hashcat_mode": 27900,
     "salt_position": "none",
     "priority": 70
@@ -2532,11 +2544,11 @@
       32
     ],
     "charset": "hex",
-    "weight": 170,
+    "weight": 180,
     "notes": "LM",
     "hashcat_mode": 3000,
     "salt_position": "none",
-    "priority": 78
+    "priority": 82
   },
   {
     "name": "QNX /etc/shadow (MD5)",
@@ -2688,11 +2700,11 @@
       32
     ],
     "charset": "hex",
-    "weight": 185,
+    "weight": 190,
     "notes": "NTLM",
     "hashcat_mode": 1000,
     "salt_position": "none",
-    "priority": 90
+    "priority": 92
   },
   {
     "name": "Radmin2",

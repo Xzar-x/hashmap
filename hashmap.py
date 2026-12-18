@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 hashmap.py — A smart hash type identifier and hashcat helper
-Version: 7.2 (Smart Scoring Engine v2 - Audited)
+Version: 7.2.1 (Smart Scoring Engine v2 - Audited)
 Author: Xzar
 Description:
   - Implements Smart Scoring Engine v2 with advanced detection:
@@ -57,6 +57,7 @@ except ImportError:
     console = _FakeConsole()
 
 # ------------------------ CONFIG / CONSTANTS ------------------------
+__version__: str = "7.2.1"
 PATTERN_MATCH_MULTIPLIER: float = 2.0
 CHARSET_MATCH_MULTIPLIER: float = 0.6
 MAX_CANDIDATES_DEFAULT: int = 10
@@ -74,6 +75,13 @@ PRIORITY_BONUS_MULTIPLIER: float = 1.5
 EXTERNAL_SALT_BONUS_MULTIPLIER: float = 1.35
 MISSING_EXTERNAL_SALT_PENALTY: float = 0.55
 UNEXPECTED_SALT_PENALTY: float = 0.5
+
+# Calibrated probability estimation constants
+PREFIX_MATCH_CONFIDENCE_PCT: float = 97.0
+UNIQUE_STRUCTURAL_CONFIDENCE_PCT: float = 96.0
+DOMINANT_STRUCTURAL_CONFIDENCE_PCT: float = 95.0
+AMBIGUOUS_SOFTMAX_TEMPERATURE: float = 65.0
+AMBIGUOUS_UNKNOWN_PRIOR_MASS: float = 0.8
 
 ROCKYOU_COMMON_PATHS: Tuple[str, ...] = (
     "/usr/share/wordlists/rockyou.txt",
@@ -328,6 +336,15 @@ KNOWN_PREFIXES: Dict[str, PrefixMatch] = {
         2100,
         "MS Cache 2 (DCC2)",
         pattern=r"^\$DCC2\$\d+#[^#]+#[0-9a-fA-F]{32}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # BLAKE2b-512 (Hashcat $BLAKE2$ format)
+    "$BLAKE2$": PrefixMatch(
+        "BLAKE2b-512",
+        600,
+        "BLAKE2b-512 (Hashcat $BLAKE2$ format)",
+        pattern=r"^\$BLAKE2\$[0-9a-fA-F]{128}$",
         case_sensitive=True,
         strict_prefix=True,
     ),
@@ -730,6 +747,40 @@ def has_hex_invalid_chars(s: str) -> bool:
     return bool(set(s) & HEX_INVALID_CHARS)
 
 
+SALTED_BLAKE2_PATTERN = re.compile(r"^\$BLAKE2\$[0-9a-fA-F]{128}:.+$")
+
+
+def check_salted_blake2_prefix(hash_str: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Recognize official Hashcat salted $BLAKE2$<128hex>:<salt> hashes (modes 610 & 620)
+    so they are not rejected as malformed unsalted mode-600 hashes.
+    """
+    s = hash_str.strip()
+    if not SALTED_BLAKE2_PATTERN.fullmatch(s):
+        return None
+    details = [
+        f"Prefix '$BLAKE2$' + 128-hex + external salt validated: +{PREFIX_MATCH_BONUS}"
+    ]
+    return [
+        {
+            "name": "BLAKE2b-512($pass.$salt)",
+            "score": PREFIX_MATCH_BONUS,
+            "details": list(details),
+            "notes": "BLAKE2b-512($pass.$salt) (Hashcat $BLAKE2$ salted format)",
+            "hashcat_mode": 610,
+            "malformed": False,
+        },
+        {
+            "name": "BLAKE2b-512($salt.$pass)",
+            "score": PREFIX_MATCH_BONUS,
+            "details": list(details),
+            "notes": "BLAKE2b-512($salt.$pass) (Hashcat $BLAKE2$ salted format)",
+            "hashcat_mode": 620,
+            "malformed": False,
+        },
+    ]
+
+
 # ============================================================================
 # LAYER 1: Check for known prefix match (highest priority)
 # ============================================================================
@@ -797,7 +848,7 @@ def check_known_prefix(hash_str: str) -> Optional[Dict[str, Any]]:
             return {
                 "name": match.name,
                 "score": PREFIX_MATCH_BONUS,
-                "probability_pct": 95.24,
+                "probability_pct": PREFIX_MATCH_CONFIDENCE_PCT,
                 "details": [
                     f"Prefix '{prefix}' + structure validated: +{PREFIX_MATCH_BONUS}"
                 ],
@@ -866,7 +917,7 @@ def analyze_base64_content(hash_str: str) -> Optional[Dict[str, Any]]:
             return {
                 "name": "LDAP {SSHA}",
                 "score": PREFIX_MATCH_BONUS + BASE64_BYTE_MATCH_BONUS,
-                "probability_pct": 95.24,
+                "probability_pct": PREFIX_MATCH_CONFIDENCE_PCT,
                 "details": details + ["SSHA: SHA1 (20 bytes) + salt"],
                 "notes": "LDAP Salted SHA1",
                 "hashcat_mode": 111,
@@ -1129,6 +1180,62 @@ class ScoringEngine:
         return self._entropy
 
 
+def calibrate_probabilities(
+    candidates: List[Dict[str, Any]], engine: ScoringEngine
+) -> List[float]:
+    """
+    Compute calibrated probability estimates (0.0-100.0%) for sorted candidates.
+
+    - Malformed or non-positive candidates receive 0.0%.
+    - Unique structural pattern matches (non-hex, non-raw-base64 with no close
+      competitor within 15% of top score) receive high confidence (95.0-96.0%).
+    - Ambiguous raw hashes (pure hex, raw base64, or multi-candidate ties) use a
+      Boltzmann/softmax share across all positive candidates plus an unknown/out-of-DB
+      prior mass so sums remain strictly < 100%, single ambiguous raw candidates stay
+      well below 65%, and order strictly matches score.
+    """
+    if not candidates:
+        return []
+
+    top = candidates[0]
+    max_score = top.get("score", 0.0)
+    if top.get("malformed") or max_score <= 0:
+        return [0.0] * len(candidates)
+
+    is_ambiguous_raw = engine._is_hex or is_valid_base64_not_hex(engine.hash_part)
+    top_sig = top.get("sig", {})
+    top_has_pattern = bool(top_sig.get("pattern")) and any(
+        d.startswith("Pattern match:") for d in top.get("details", [])
+    )
+    no_close_competitor = (
+        len(candidates) == 1 or candidates[1].get("score", 0.0) < max_score * 0.85
+    )
+
+    if not is_ambiguous_raw and top_has_pattern and no_close_competitor:
+        if len(candidates) == 1:
+            return [UNIQUE_STRUCTURAL_CONFIDENCE_PCT]
+        rem_weights = [
+            math.exp((c.get("score", 0.0) - max_score) / AMBIGUOUS_SOFTMAX_TEMPERATURE)
+            if c.get("score", 0.0) > 0 and not c.get("malformed")
+            else 0.0
+            for c in candidates[1:]
+        ]
+        rem_denom = sum(rem_weights) + 1.0
+        probs = [DOMINANT_STRUCTURAL_CONFIDENCE_PCT]
+        for w in rem_weights:
+            probs.append(round(3.0 * w / rem_denom, 2) if w > 0 else 0.0)
+        return probs
+
+    weights = [
+        math.exp((c.get("score", 0.0) - max_score) / AMBIGUOUS_SOFTMAX_TEMPERATURE)
+        if c.get("score", 0.0) > 0 and not c.get("malformed")
+        else 0.0
+        for c in candidates
+    ]
+    denom = sum(weights) + AMBIGUOUS_UNKNOWN_PRIOR_MASS
+    return [round(100.0 * w / denom, 2) if w > 0 else 0.0 for w in weights]
+
+
 # ============================================================================
 # MAIN DETECTION FUNCTION
 # ============================================================================
@@ -1157,6 +1264,23 @@ def detect_hash(
     # ================================================================
     # LAYER 1: Known prefix check (highest priority)
     # ================================================================
+    salted_blake2 = check_salted_blake2_prefix(layer1_input)
+    if salted_blake2:
+        engine = ScoringEngine(input_str)
+        calibrated_probs = calibrate_probabilities(salted_blake2, engine)
+        return [
+            {
+                "name": cand["name"],
+                "score": round(cand["score"], 2),
+                "probability_pct": prob,
+                "details": cand["details"],
+                "notes": cand["notes"],
+                "hashcat_mode": cand["hashcat_mode"],
+                "malformed": False,
+            }
+            for cand, prob in zip(salted_blake2[:top_k], calibrated_probs[:top_k])
+        ]
+
     prefix_result = check_known_prefix(layer1_input)
     if prefix_result:
         # Return prefix match as the definitive answer
@@ -1215,15 +1339,12 @@ def detect_hash(
     if not candidates:
         return []
 
+    # Calibrate probabilities across all qualifying candidates before top_k slicing
+    calibrated_probs = calibrate_probabilities(candidates, engine)
+
     # Format output
-    max_score = candidates[0].get("score", 1.0) if candidates else 1.0
     output = []
-    for cand in candidates[:top_k]:
-        prob = (
-            percent(min(cand.get("score", 0) / (max_score * 1.05), 1.0))
-            if max_score > 0
-            else 0.0
-        )
+    for cand, prob in zip(candidates[:top_k], calibrated_probs[:top_k]):
         output.append(
             {
                 "name": cand.get("name", cand.get("sig", {}).get("name", "Unknown")),
@@ -1330,11 +1451,13 @@ def gen_hashcat_cmd(hash_str: str, best_candidate: Dict) -> str:
     parsed = parse_hash_input(hash_str)
     # Strip username for user:hash inputs, preserve hash:salt and multi-colon hashes
     cmd_hash = parsed.hash_part if parsed.username else hash_str.strip()
+    escaped_hash = cmd_hash.replace("'", "'\"'\"'")
+    quoted_hash = f"'{escaped_hash}'"
     wordlist = find_rockyou_wordlist()
-    return f"hashcat -m {mode} -a 0 {shlex.quote(cmd_hash)} {shlex.quote(wordlist)}"
+    return f"hashcat -m {mode} -a 0 {quoted_hash} {shlex.quote(wordlist)}"
 
 
-HELP_TEXT = """hashmap v7.2 — Smart Hash Identifier + Hashcat Helper
+HELP_TEXT = f"""hashmap v{__version__} — Smart Hash Identifier + Hashcat Helper
 
 Smart Scoring Engine v2 Features:
   * Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)
@@ -1367,7 +1490,7 @@ def print_help_and_exit(parser: argparse.ArgumentParser) -> None:
     """Display help message and exit."""
     if RICH_AVAILABLE:
         help_markup = (
-            "[bold]hashmap v7.2 — Smart Hash Identifier + Hashcat Helper[/bold]\n\n"
+            f"[bold]hashmap v{__version__} — Smart Hash Identifier + Hashcat Helper[/bold]\n\n"
             "[bold yellow]Smart Scoring Engine v2 Features[/bold yellow]\n"
             "  [cyan]•[/cyan] Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)\n"
             "  [cyan]•[/cyan] Layer 2: Base64 binary analysis (decoded byte length detection)\n"
@@ -1393,7 +1516,7 @@ def print_help_and_exit(parser: argparse.ArgumentParser) -> None:
         console.print(
             Panel(
                 help_markup,
-                title="[bold cyan]hashmap v7.2 — Help[/bold cyan]",
+                title=f"[bold cyan]hashmap v{__version__} — Help[/bold cyan]",
                 expand=False,
                 border_style="cyan",
                 padding=(1, 2),
@@ -1428,6 +1551,7 @@ def pretty_print_results(
         table.add_column("Algorithm", style="bold", min_width=20)
         table.add_column("Mode", style="cyan", width=8)
         table.add_column("Score", style="yellow", width=8)
+        table.add_column("Prob", style="green", width=7)
         if verbose:
             table.add_column("Scoring Details", style="white", min_width=30)
         table.add_column("Notes", style="dim")
@@ -1439,7 +1563,8 @@ def pretty_print_results(
                 else "N/A"
             )
             score = "INVALID" if c.get("malformed") else f"{c['score']:.1f}"
-            row_items = [str(i), c["name"], mode, score]
+            prob = "0.0%" if c.get("malformed") else f"{c['probability_pct']:.1f}%"
+            row_items = [str(i), c["name"], mode, score, prob]
             if verbose:
                 row_items.append(", ".join(c["details"]))
             row_items.append(c["notes"])
@@ -1456,7 +1581,8 @@ def pretty_print_results(
                 else "N/A"
             )
             score_display = "INVALID" if c.get("malformed") else f"{c['score']:.1f}"
-            print(f"{i}. {c['name']} (Score: {score_display})")
+            prob_display = "0.0%" if c.get("malformed") else f"{c['probability_pct']:.1f}%"
+            print(f"{i}. {c['name']} (Score: {score_display}, Prob: {prob_display})")
             print(f"   Mode: {mode} | Notes: {c['notes']}")
         print("-" * (22 + len(hash_str)))
 
@@ -1465,7 +1591,7 @@ def pretty_print_results(
 def main() -> None:
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
-        description="hashmap v7.2 — Smart Hash Identifier", add_help=False
+        description=f"hashmap v{__version__} — Smart Hash Identifier", add_help=False
     )
     parser.add_argument("hashes", nargs="*", help="One or more hashes to identify")
     parser.add_argument("-f", "--file", help="File with one hash per line")

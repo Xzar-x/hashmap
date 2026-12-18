@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hashmap"
-version = "7.2.0"
+version = "7.2.1"
 description = "A smart hash type identifier and hashcat helper"
 readme = "README.md"
 license = { file = "LICENSE" }

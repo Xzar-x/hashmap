@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import shlex
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -97,7 +99,8 @@ class TestPrefixValidation(BaseHashmapTest):
         self.assertEqual(len(res), 1)
         self.assertFalse(res[0]["malformed"])
         self.assertEqual(res[0]["hashcat_mode"], 3200)
-        self.assertEqual(res[0]["probability_pct"], 95.24)
+        self.assertGreaterEqual(res[0]["probability_pct"], 95.0)
+        self.assertLessEqual(res[0]["probability_pct"], 98.0)
 
         for broken in ("$2y$10$abc", "$2y$"):
             self.assertTrue(hashmap.is_valid_hash_line(broken))
@@ -351,8 +354,38 @@ class TestRockyouAndCommandGeneration(BaseHashmapTest):
             )
             self.assertEqual(
                 cmd,
-                "hashcat -m 0 -a 0 5f4dcc3b5aa765d61d8327deb882cf99 '/tmp/my wordlists/rockyou.txt'",
+                "hashcat -m 0 -a 0 '5f4dcc3b5aa765d61d8327deb882cf99' '/tmp/my wordlists/rockyou.txt'",
             )
+
+        plain_path = "/usr/share/wordlists/rockyou.txt"
+        with patch("hashmap.find_rockyou_wordlist", return_value=plain_path):
+            cmd_hex = hashmap.gen_hashcat_cmd(
+                "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
+                {"name": "SHA1", "hashcat_mode": 100, "malformed": False},
+            )
+            self.assertEqual(
+                cmd_hex,
+                "hashcat -m 100 -a 0 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3' /usr/share/wordlists/rockyou.txt",
+            )
+
+            bcrypt_h = "$2b$10$aAnla/Mo7h9rY3EvKi1q.e7gZH6v/LTNnoWdYA41dRjScfNyZI8Te"
+            cmd_bcrypt = hashmap.gen_hashcat_cmd(
+                bcrypt_h,
+                {"name": "bcrypt $2*$, Blowfish (Unix)", "hashcat_mode": 3200, "malformed": False},
+            )
+            self.assertEqual(
+                cmd_bcrypt,
+                f"hashcat -m 3200 -a 0 '{bcrypt_h}' /usr/share/wordlists/rockyou.txt",
+            )
+
+            tricky_hash = "5f4dcc3b5aa765d61d8327deb882cf99:sa'lt"
+            cmd_quote = hashmap.gen_hashcat_cmd(
+                tricky_hash,
+                {"name": "md5($pass.$salt)", "hashcat_mode": 10, "malformed": False},
+            )
+            self.assertIn("'5f4dcc3b5aa765d61d8327deb882cf99:sa'\"'\"'lt'", cmd_quote)
+            tokens = shlex.split(cmd_quote)
+            self.assertEqual(tokens[5], tricky_hash)
 
         malformed_cmd = hashmap.gen_hashcat_cmd(
             "$2y$10$short",
@@ -360,6 +393,173 @@ class TestRockyouAndCommandGeneration(BaseHashmapTest):
         )
         self.assertTrue(malformed_cmd.startswith("#"))
         self.assertIn("Invalid or truncated", malformed_cmd)
+
+
+class TestTier1ToleranceAndNewAlgorithms(BaseHashmapTest):
+    def test_blake2_prefix_and_raw(self) -> None:
+        raw_blake2b_512 = hashlib.blake2b(b"test").hexdigest()
+        prefixed = f"$BLAKE2${raw_blake2b_512}"
+
+        res_prefixed = hashmap.detect_hash(prefixed, self.signatures)
+        self.assertEqual(len(res_prefixed), 1)
+        self.assertEqual(res_prefixed[0]["name"], "BLAKE2b-512")
+        self.assertEqual(res_prefixed[0]["hashcat_mode"], 600)
+        self.assertFalse(res_prefixed[0]["malformed"])
+        self.assertGreaterEqual(res_prefixed[0]["probability_pct"], 95.0)
+        self.assertLessEqual(res_prefixed[0]["probability_pct"], 98.0)
+
+        for bad_sample in ("$BLAKE2$deadbeef", "$BLAKE2$deadbeef:1033", f"$BLAKE2${raw_blake2b_512}:"):
+            res_bad = hashmap.detect_hash(bad_sample, self.signatures)
+            self.assertEqual(len(res_bad), 1, msg=bad_sample)
+            self.assertTrue(res_bad[0]["malformed"], msg=bad_sample)
+            self.assertIsNone(res_bad[0]["hashcat_mode"], msg=bad_sample)
+            self.assertEqual(res_bad[0]["probability_pct"], 0.0, msg=bad_sample)
+
+        salted_blake2 = f"$BLAKE2${raw_blake2b_512}:1033"
+        res_salted = hashmap.get_similar_candidates(
+            hashmap.detect_hash(salted_blake2, self.signatures), 15.0
+        )
+        self.assertEqual(len(res_salted), 2)
+        self.assertEqual([r["hashcat_mode"] for r in res_salted], [610, 620])
+        for cand in res_salted:
+            self.assertFalse(cand["malformed"])
+            self.assertLessEqual(cand["probability_pct"], 65.0)
+            self.assertGreater(cand["probability_pct"], 0.0)
+            self.assertNotEqual(cand["probability_pct"], 95.24)
+        self.assertLess(sum(r["probability_pct"] for r in res_salted), 100.0)
+        with patch("hashmap.find_rockyou_wordlist", return_value="/usr/share/wordlists/rockyou.txt"):
+            salted_cmd = hashmap.gen_hashcat_cmd(salted_blake2, res_salted[0])
+            self.assertEqual(
+                salted_cmd,
+                f"hashcat -m 610 -a 0 '{salted_blake2}' /usr/share/wordlists/rockyou.txt",
+            )
+
+        res_raw = hashmap.get_similar_candidates(
+            hashmap.detect_hash(raw_blake2b_512, self.signatures), 15.0
+        )
+        names = [r["name"] for r in res_raw]
+        self.assertEqual(names[0], "SHA2-512")
+        self.assertIn("BLAKE2b-512", names)
+        blake_entry = next(r for r in res_raw if r["name"] == "BLAKE2b-512")
+        self.assertEqual(blake_entry["hashcat_mode"], 600)
+
+    def test_sha2_512_256_in_64hex_candidates(self) -> None:
+        h64 = "3d37fe58435e0d87323dee4a2c1b339ef954de63716ee79f5747f94d974f913f"
+        res = hashmap.get_similar_candidates(
+            hashmap.detect_hash(h64, self.signatures), 15.0
+        )
+        names = [r["name"] for r in res]
+        self.assertEqual(names[0], "SHA2-256")
+        self.assertIn("SHA2-512/256", names)
+        entry = next(r for r in res if r["name"] == "SHA2-512/256")
+        self.assertIsNone(entry["hashcat_mode"])
+        self.assertEqual(entry["notes"], "SHA-512/256 (truncated SHA-512)")
+
+    def test_popular_and_rare_raw_recall_within_default_tolerance(self) -> None:
+        popular = [
+            ("098f6bcd4621d373cade4e832627b4f6", "MD5", True),
+            ("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", "SHA1", True),
+            ("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "SHA2-256", True),
+            (hashlib.sha512(b"test").hexdigest(), "SHA2-512", True),
+            (hashlib.sha224(b"test").hexdigest(), "SHA2-224", True),
+            (hashlib.sha384(b"test").hexdigest(), "SHA2-384", True),
+            (hashlib.sha3_256(b"test").hexdigest(), "SHA3-256", False),
+            ("0cb6948805f797bf2a82807973b89537", "NTLM", False),
+            ("d87f7e0c", "CRC32", True),
+            ("$2b$10$aAnla/Mo7h9rY3EvKi1q.e7gZH6v/LTNnoWdYA41dRjScfNyZI8Te", "bcrypt $2*$, Blowfish (Unix)", True),
+        ]
+        for sample, expected_name, expect_top1 in popular:
+            cands = hashmap.get_similar_candidates(
+                hashmap.detect_hash(sample, self.signatures, top_k=10), 15.0
+            )
+            names = [c["name"] for c in cands]
+            self.assertIn(expected_name, names, msg=f"Missing {expected_name} for {sample}")
+            if expect_top1:
+                self.assertEqual(names[0], expected_name, msg=f"Expected #1 {expected_name}, got {names[0]}")
+
+        rare = [
+            (hashlib.sha3_512(b"test").hexdigest(), "SHA3-512"),
+            (hashlib.sha3_224(b"test").hexdigest(), "SHA3-224"),
+            (hashlib.sha3_384(b"test").hexdigest(), "SHA3-384"),
+            (hashlib.blake2b(b"test").hexdigest(), "BLAKE2b-512"),
+            (hashlib.blake2s(b"test").hexdigest(), "BLAKE2s-256"),
+            ("5e52fee47e6b070565f74372468cdc699de89107", "RIPEMD-160"),
+            ("55e12e91650d2fec56ec74e1d3e4ddbfce2ef3a65890c2a19ecf88a307e76a23", "ShangMi 3 (SM3)"),
+            ("3d37fe58435e0d87323dee4a2c1b339ef954de63716ee79f5747f94d974f913f", "SHA2-512/256"),
+            ("db346d691d7acc4dc2625db19f9e3f52", "MD4"),
+            ("9c22ff5f21f0b81b113e63f7db6da94fedef11b2119b4088b89664fb9a3cb658", "Keccak-256"),
+        ]
+        for sample, expected_name in rare:
+            cands = hashmap.get_similar_candidates(
+                hashmap.detect_hash(sample, self.signatures, top_k=10), 15.0
+            )
+            names = [c["name"] for c in cands]
+            self.assertIn(expected_name, names, msg=f"Missing rare {expected_name}: got {names}")
+            for name in names:
+                self.assertNotIn("$pass", name, msg=f"Tier-2/3 leaked into 15% tolerance: {name}")
+                self.assertNotIn("$salt", name, msg=f"Tier-3 salted leaked into 15% tolerance: {name}")
+
+    def test_crc32_non_cryptographic_note(self) -> None:
+        res = hashmap.get_similar_candidates(
+            hashmap.detect_hash("d87f7e0c", self.signatures), 15.0
+        )
+        by_name = {r["name"]: r for r in res}
+        self.assertIn("CRC32", by_name)
+        self.assertIn("CRC32C", by_name)
+        for name in ("CRC32", "CRC32C"):
+            notes = by_name[name]["notes"]
+            for algo in ("xxHash32", "MurmurHash3", "FNV-1a 32", "Adler-32", "Jenkins"):
+                self.assertIn(algo, notes, msg=f"{name} notes missing {algo}: {notes}")
+
+
+class TestProbabilityCalibration(BaseHashmapTest):
+    def test_high_confidence_for_prefix_and_unique_structural_formats(self) -> None:
+        confident_samples = [
+            "$2b$10$aAnla/Mo7h9rY3EvKi1q.e7gZH6v/LTNnoWdYA41dRjScfNyZI8Te",
+            "0UL5G37JOI0SX::6VB1IS0KA74:ebe1afa18b7fbfa6:aab8bf8675658dd2a939458a1077ba08:010100000000000031c8aa092510945398b9f7b7dde1a9fb00000000f7876f2b04b700",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "sha256:1000:NjI3MDM3:vVfavLQL9ZWjg8BUMq6/FB8FtpkIGWYk",
+            "$DCC2$10240#6848#e2829c8af2232fa53797e2f0e35e4626",
+            f"$BLAKE2${hashlib.blake2b(b'test').hexdigest()}",
+        ]
+        for sample in confident_samples:
+            res = hashmap.detect_hash(sample, self.signatures)
+            self.assertTrue(res, msg=sample)
+            self.assertGreaterEqual(res[0]["probability_pct"], 90.0, msg=sample)
+            self.assertLessEqual(res[0]["probability_pct"], 98.0, msg=sample)
+            self.assertLess(sum(r["probability_pct"] for r in res), 100.0, msg=sample)
+
+    def test_calibrated_honest_probabilities_for_ambiguous_raw_hashes(self) -> None:
+        raw_samples = [
+            "098f6bcd4621d373cade4e832627b4f6",  # 32-hex MD5
+            hashlib.sha256(b"test").hexdigest(),  # 64-hex SHA2-256
+            hashlib.sha512(b"test").hexdigest(),  # 128-hex SHA2-512
+            "d87f7e0c",  # 8-hex CRC32
+            "a" * 80,  # 80-hex single candidate (RIPEMD-320)
+            base64.b64encode(hashlib.sha1(b"test").digest()).decode(),  # raw base64
+        ]
+        for sample in raw_samples:
+            res = hashmap.detect_hash(sample, self.signatures, top_k=50)
+            self.assertTrue(res, msg=sample)
+            self.assertNotEqual(res[0]["probability_pct"], 95.24, msg=sample)
+            self.assertLessEqual(res[0]["probability_pct"], 65.0, msg=sample)
+            self.assertGreater(res[0]["probability_pct"], 0.0, msg=sample)
+            self.assertLess(sum(r["probability_pct"] for r in res), 100.0, msg=sample)
+
+            # Verify probability order strictly matches score order
+            for prev, curr in zip(res, res[1:]):
+                if prev["score"] > curr["score"]:
+                    self.assertGreaterEqual(prev["probability_pct"], curr["probability_pct"])
+                elif prev["score"] == curr["score"]:
+                    self.assertEqual(prev["probability_pct"], curr["probability_pct"])
+
+        # Multi-candidate 64-hex has realistic share for #1 (~20-35%)
+        res64 = hashmap.detect_hash(hashlib.sha256(b"test").hexdigest(), self.signatures)
+        self.assertGreaterEqual(res64[0]["probability_pct"], 18.0)
+        self.assertLessEqual(res64[0]["probability_pct"], 38.0)
+
+    def test_version_constant(self) -> None:
+        self.assertEqual(hashmap.__version__, "7.2.1")
 
 
 if __name__ == "__main__":

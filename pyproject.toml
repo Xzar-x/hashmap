@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hashmap"
-version = "7.1.0"
+version = "7.2.0"
 description = "A smart hash type identifier and hashcat helper"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -13,6 +13,9 @@ authors = [{ name = "Xzar" }]
 dependencies = [
     "rich>=13.0.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0.0"]
 
 [project.scripts]
 hashmap = "hashmap:main"

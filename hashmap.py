@@ -2,15 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 hashmap.py — A smart hash type identifier and hashcat helper
-Version: 7.1 (Smart Scoring Engine v2 - Fixed)
+Version: 7.2 (Smart Scoring Engine v2 - Audited)
 Author: Xzar
 Description:
   - Implements Smart Scoring Engine v2 with advanced detection:
-    * Layer 1: High-priority prefix matching for MCF/LDAP hashes (+500 bonus)
+    * Layer 1: High-priority prefix matching + structural/Base64 validation
     * Layer 2: Base64 binary analysis for LDAP hash byte-length detection
     * Layer 3: Shannon entropy calculation for false positive filtering
     * Layer 4: Strict length/charset enforcement (no tolerance for short hashes)
-  - Signature database with over 150 hash types loaded from an external JSON file.
+  - Signature database loaded from an external JSON file.
   - Dynamic path resolution makes the script portable and easy to install system-wide.
 Usage:
   hashmap <hash>
@@ -25,6 +25,9 @@ import base64
 import os
 import math
 import shlex
+import shutil
+import subprocess
+from functools import lru_cache
 from typing import List, Tuple, Dict, Any, Optional, Set, NamedTuple
 from collections import Counter
 
@@ -67,6 +70,22 @@ ENTROPY_PENALTY_MULTIPLIER: float = 50.0  # Layer 3: Heavy penalty for low entro
 SHORT_HASH_LENGTH_THRESHOLD: int = (
     40  # Layer 4: No tolerance for hashes shorter than this
 )
+PRIORITY_BONUS_MULTIPLIER: float = 1.5
+EXTERNAL_SALT_BONUS_MULTIPLIER: float = 1.35
+MISSING_EXTERNAL_SALT_PENALTY: float = 0.55
+UNEXPECTED_SALT_PENALTY: float = 0.5
+
+ROCKYOU_COMMON_PATHS: Tuple[str, ...] = (
+    "/usr/share/wordlists/rockyou.txt",
+    "/usr/share/seclists/Passwords/Leaked-Databases/rockyou.txt",
+    "/usr/share/wordlists/SecLists/Passwords/Leaked-Databases/rockyou.txt",
+    "/usr/share/dict/rockyou.txt",
+    "/opt/wordlists/rockyou.txt",
+    "/usr/local/share/wordlists/rockyou.txt",
+)
+ROCKYOU_FALLBACK_PATH: str = "/path/to/wordlist.txt"
+LOCATE_TIMEOUT_SECONDS: float = 1.5
+STANDARD_HEX_HASH_LENGTHS: Set[int] = {16, 32, 40, 56, 64, 96, 128}
 
 # --- Dynamic path resolution for the signatures file ---
 try:
@@ -81,61 +100,416 @@ except NameError:
 # If hash_str.startswith(prefix), this algorithm gets +500 bonus and others
 # are filtered out. This fixes MCF hash detection failures.
 # ============================================================================
+class ParsedInput(NamedTuple):
+    """Result of splitting input line into hash, optional salt, and optional username."""
+
+    hash_part: str
+    salt_part: str
+    username: str = ""
+
+
 class PrefixMatch(NamedTuple):
-    """Represents a known hash prefix with its algorithm info."""
+    """Represents a known hash prefix with structural validation rules."""
 
     name: str
     hashcat_mode: Optional[int]
     notes: str
+    pattern: Optional[str] = None
+    case_sensitive: bool = True
+    base64_exact_bytes: Optional[int] = None
+    base64_min_bytes: Optional[int] = None
+    strict_prefix: bool = True  # True => invalid structure emits malformed warning; False => fall through
 
 
 KNOWN_PREFIXES: Dict[str, PrefixMatch] = {
-    # MD5-Crypt (Unix)
+    # MD5-Crypt / APR1 (Unix / Apache)
     "$1$": PrefixMatch(
-        "md5crypt, MD5 (Unix), Cisco-IOS $1$ (MD5)", 500, "MD5-based Unix crypt"
+        "md5crypt, MD5 (Unix), Cisco-IOS $1$ (MD5)",
+        500,
+        "MD5-based Unix crypt",
+        pattern=r"^\$1\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{22}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$apr1$": PrefixMatch(
+        "Apache $apr1$ MD5, md5apr1, MD5 (APR)",
+        1600,
+        "Apache MD5",
+        pattern=r"^\$apr1\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{22}$",
+        case_sensitive=True,
+        strict_prefix=True,
     ),
     # Bcrypt variants
-    "$2$": PrefixMatch("bcrypt $2*$, Blowfish (Unix)", 3200, "Bcrypt"),
-    "$2a$": PrefixMatch("bcrypt $2*$, Blowfish (Unix)", 3200, "Bcrypt"),
-    "$2b$": PrefixMatch("bcrypt $2*$, Blowfish (Unix)", 3200, "Bcrypt"),
-    "$2y$": PrefixMatch("bcrypt $2*$, Blowfish (Unix)", 3200, "Bcrypt"),
-    # SHA256-Crypt (Unix)
-    "$5$": PrefixMatch(
-        "sha256crypt $5$, SHA256 (Unix)", 7400, "SHA256-based Unix crypt"
+    "$2$": PrefixMatch(
+        "bcrypt $2*$, Blowfish (Unix)",
+        3200,
+        "Bcrypt",
+        pattern=r"^\$2\$\d{2}\$[./A-Za-z0-9]{53}$",
+        case_sensitive=True,
+        strict_prefix=True,
     ),
-    # SHA512-Crypt (Unix)
+    "$2a$": PrefixMatch(
+        "bcrypt $2*$, Blowfish (Unix)",
+        3200,
+        "Bcrypt",
+        pattern=r"^\$2a\$\d{2}\$[./A-Za-z0-9]{53}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$2b$": PrefixMatch(
+        "bcrypt $2*$, Blowfish (Unix)",
+        3200,
+        "Bcrypt",
+        pattern=r"^\$2b\$\d{2}\$[./A-Za-z0-9]{53}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$2x$": PrefixMatch(
+        "bcrypt $2*$, Blowfish (Unix)",
+        3200,
+        "Bcrypt",
+        pattern=r"^\$2x\$\d{2}\$[./A-Za-z0-9]{53}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$2y$": PrefixMatch(
+        "bcrypt $2*$, Blowfish (Unix)",
+        3200,
+        "Bcrypt",
+        pattern=r"^\$2y\$\d{2}\$[./A-Za-z0-9]{53}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # SHA256-Crypt / SHA512-Crypt (Unix)
+    "$5$": PrefixMatch(
+        "sha256crypt $5$, SHA256 (Unix)",
+        7400,
+        "SHA256-based Unix crypt",
+        pattern=r"^\$5\$(?:rounds=\d+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{43}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
     "$6$": PrefixMatch(
-        "sha512crypt $6$, SHA512 (Unix)", 1800, "SHA512-based Unix crypt"
+        "sha512crypt $6$, SHA512 (Unix)",
+        1800,
+        "SHA512-based Unix crypt",
+        pattern=r"^\$6\$(?:rounds=\d+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # Cisco IOS $8$ / $9$
+    "$8$": PrefixMatch(
+        "Cisco-IOS $8$ (PBKDF2-SHA256)",
+        9200,
+        "Cisco IOS PBKDF2-SHA256",
+        pattern=r"^\$8\$[./A-Za-z0-9]{14}\$[./A-Za-z0-9]{43}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$9$": PrefixMatch(
+        "Cisco-IOS $9$ (scrypt)",
+        9300,
+        "Cisco IOS scrypt",
+        pattern=r"^\$9\$[./A-Za-z0-9]{14}\$[./A-Za-z0-9]{43}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # PHPass
+    "$P$": PrefixMatch(
+        "phpass (WordPress, Joomla)",
+        400,
+        "PHPass portable hash",
+        pattern=r"^\$P\$[./0-9A-Za-z]{31}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$H$": PrefixMatch(
+        "phpass (phpBB3)",
+        400,
+        "PHPass portable hash",
+        pattern=r"^\$H\$[./0-9A-Za-z]{31}$",
+        case_sensitive=True,
+        strict_prefix=True,
     ),
     # Argon2
-    "$argon2i$": PrefixMatch("Argon2i", 13100, "Argon2i"),
-    "$argon2d$": PrefixMatch("Argon2d", 13100, "Argon2d"),
-    "$argon2id$": PrefixMatch("Argon2id", 13100, "Argon2id"),
-    "$argon2": PrefixMatch("Argon2", 13100, "Argon2 variant"),
-    # LDAP hashes
-    "{SSHA}": PrefixMatch("LDAP {SSHA}", 111, "LDAP Salted SHA1"),
-    "{SHA}": PrefixMatch("LDAP {SHA}", 101, "LDAP SHA1"),
-    "{SSHA256}": PrefixMatch("LDAP {SSHA256}", 1711, "LDAP Salted SHA256"),
-    "{SSHA512}": PrefixMatch("LDAP {SSHA512}", 1711, "LDAP Salted SHA512"),
-    "{SMD5}": PrefixMatch("LDAP {SMD5}", 6300, "LDAP Salted MD5"),
-    "{MD5}": PrefixMatch("LDAP {MD5}", 6300, "LDAP MD5"),
-    # PHPass
-    "$P$": PrefixMatch("phpass (WordPress, Joomla)", 400, "PHPass portable hash"),
-    "$H$": PrefixMatch("phpass (phpBB3)", 400, "PHPass portable hash"),
-    # Apache
-    "$apr1$": PrefixMatch("Apache $apr1$ MD5", 1600, "Apache MD5"),
-    # Scrypt
-    "$7$": PrefixMatch("scrypt", 8900, "scrypt"),
-    "$scrypt$": PrefixMatch("scrypt", 8900, "scrypt"),
-    # Yescrypt
-    "$y$": PrefixMatch("yescrypt", 13400, "yescrypt"),
-    # PBKDF2
-    "$pbkdf2-sha256$": PrefixMatch("PBKDF2-HMAC-SHA256", 10900, "PBKDF2-SHA256"),
-    "$pbkdf2-sha512$": PrefixMatch("PBKDF2-HMAC-SHA512", 12100, "PBKDF2-SHA512"),
-    "$pbkdf2$": PrefixMatch("PBKDF2-HMAC-SHA1", 12000, "PBKDF2-SHA1"),
-    # Bazy danych
-    "*": PrefixMatch("MySQL 4.1/MySQL 5", 300, "MySQL 4.1+"),
-    "md5": PrefixMatch("PostgreSQL MD5", 11400, "PostgreSQL md5(pass+user)"),
+    "$argon2id$": PrefixMatch(
+        "Argon2id",
+        34000,
+        "Argon2id",
+        pattern=r"^\$argon2id\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$argon2i$": PrefixMatch(
+        "Argon2i",
+        34000,
+        "Argon2i",
+        pattern=r"^\$argon2i\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$argon2d$": PrefixMatch(
+        "Argon2d",
+        34000,
+        "Argon2d",
+        pattern=r"^\$argon2d\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$argon2": PrefixMatch(
+        "Argon2",
+        34000,
+        "Argon2 variant",
+        pattern=r"^\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # Passlib PBKDF2
+    "$pbkdf2-sha512$": PrefixMatch(
+        "Python passlib pbkdf2-sha512",
+        20200,
+        "Python passlib PBKDF2-SHA512",
+        pattern=r"^\$pbkdf2-sha512\$\d+\$[./A-Za-z0-9+=]+\$[./A-Za-z0-9+=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$pbkdf2-sha256$": PrefixMatch(
+        "Python passlib pbkdf2-sha256",
+        20300,
+        "Python passlib PBKDF2-SHA256",
+        pattern=r"^\$pbkdf2-sha256\$\d+\$[./A-Za-z0-9+=]+\$[./A-Za-z0-9+=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$pbkdf2$": PrefixMatch(
+        "Python passlib pbkdf2-sha1",
+        20400,
+        "Python passlib PBKDF2-SHA1",
+        pattern=r"^\$pbkdf2\$\d+\$[./A-Za-z0-9+=]+\$[./A-Za-z0-9+=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # Scrypt / Yescrypt
+    "$7$": PrefixMatch(
+        "scrypt (libcrypt $7$)",
+        None,
+        "libcrypt scrypt",
+        pattern=r"^\$7\$[./A-Za-z0-9]{11,}\$[./A-Za-z0-9]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$scrypt$": PrefixMatch(
+        "scrypt (passlib $scrypt$)",
+        None,
+        "passlib scrypt",
+        pattern=r"^\$scrypt\$ln=\d+,r=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "SCRYPT:": PrefixMatch(
+        "scrypt",
+        8900,
+        "scrypt",
+        pattern=r"^SCRYPT:\d+:\d+:\d+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$y$": PrefixMatch(
+        "yescrypt",
+        None,
+        "yescrypt",
+        pattern=r"^\$y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # DCC2
+    "$DCC2$": PrefixMatch(
+        "Domain Cached Credentials 2 (DCC2), MS Cache 2",
+        2100,
+        "MS Cache 2 (DCC2)",
+        pattern=r"^\$DCC2\$\d+#[^#]+#[0-9a-fA-F]{32}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # Kerberos 5
+    "$krb5tgs$23$": PrefixMatch(
+        "Kerberos 5, etype 23, TGS-REP",
+        13100,
+        "Kerberos 5 TGS-REP (RC4-HMAC)",
+        pattern=r"^\$krb5tgs\$23\$\*?[^$]+\$[^$]+\$[^$*]+\*?\$[0-9a-fA-F]{32}\$[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5tgs$17$": PrefixMatch(
+        "Kerberos 5, etype 17, TGS-REP",
+        19600,
+        "Kerberos 5 TGS-REP (AES128-CTS-HMAC-SHA1-96)",
+        pattern=r"^\$krb5tgs\$17\$[^$]+\$[^$]+\$(?:[^$]+\$)?[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5tgs$18$": PrefixMatch(
+        "Kerberos 5, etype 18, TGS-REP",
+        19700,
+        "Kerberos 5 TGS-REP (AES256-CTS-HMAC-SHA1-96)",
+        pattern=r"^\$krb5tgs\$18\$[^$]+\$[^$]+\$(?:[^$]+\$)?[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5asrep$23$": PrefixMatch(
+        "Kerberos 5, etype 23, AS-REP",
+        18200,
+        "Kerberos 5 AS-REP (RC4-HMAC)",
+        pattern=r"^\$krb5asrep\$23\$[^:$]+:[0-9a-fA-F]{32}\$[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5pa$23$": PrefixMatch(
+        "Kerberos 5, etype 23, AS-REQ Pre-Auth",
+        7500,
+        "Kerberos 5 AS-REQ Pre-Auth (etype 23)",
+        pattern=r"^\$krb5pa\$23\$[^$]*\$[^$]*\$[^$]*\$[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5pa$17$": PrefixMatch(
+        "Kerberos 5, etype 17, Pre-Auth",
+        19800,
+        "Kerberos 5 Pre-Auth (etype 17)",
+        pattern=r"^\$krb5pa\$17\$[^$]*\$[^$]*\$[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "$krb5pa$18$": PrefixMatch(
+        "Kerberos 5, etype 18, Pre-Auth",
+        19900,
+        "Kerberos 5 Pre-Auth (etype 18)",
+        pattern=r"^\$krb5pa\$18\$[^$]*\$[^$]*\$[0-9a-fA-F]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # Django
+    "pbkdf2_sha256$": PrefixMatch(
+        "Django (PBKDF2-SHA256)",
+        10000,
+        "Django PBKDF2-SHA256",
+        pattern=r"^pbkdf2_sha256\$\d+\$[^$]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "argon2$argon2": PrefixMatch(
+        "Django (Argon2)",
+        None,
+        "Django Argon2",
+        pattern=r"^argon2\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # AIX (case-sensitive lowercase, checked before case-insensitive LDAP)
+    "{smd5}": PrefixMatch(
+        "AIX {smd5}",
+        6300,
+        "AIX salted MD5",
+        pattern=r"^\{smd5\}[0-9a-fA-F]+\$[./0-9A-Za-z]{22}$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "{ssha1}": PrefixMatch(
+        "AIX {ssha1}",
+        6700,
+        "AIX salted SHA1",
+        pattern=r"^\{ssha1\}\d{2}\$[./0-9A-Za-z]+\$[./0-9A-Za-z]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "{ssha256}": PrefixMatch(
+        "AIX {ssha256}",
+        6400,
+        "AIX salted SHA256",
+        pattern=r"^\{ssha256\}\d{2}\$[./0-9A-Za-z]+\$[./0-9A-Za-z]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    "{ssha512}": PrefixMatch(
+        "AIX {ssha512}",
+        6500,
+        "AIX salted SHA512",
+        pattern=r"^\{ssha512\}\d{2}\$[./0-9A-Za-z]+\$[./0-9A-Za-z]+$",
+        case_sensitive=True,
+        strict_prefix=True,
+    ),
+    # LDAP (case-insensitive prefix + Base64 byte validation)
+    "{SHA}": PrefixMatch(
+        "LDAP {SHA}",
+        101,
+        "LDAP SHA1",
+        pattern=r"^\{SHA\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_exact_bytes=20,
+        strict_prefix=True,
+    ),
+    "{SSHA}": PrefixMatch(
+        "LDAP {SSHA}",
+        111,
+        "LDAP Salted SHA1",
+        pattern=r"^\{SSHA\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_min_bytes=21,
+        strict_prefix=True,
+    ),
+    "{SSHA256}": PrefixMatch(
+        "LDAP {SSHA256}",
+        1411,
+        "LDAP Salted SHA256",
+        pattern=r"^\{SSHA256\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_min_bytes=33,
+        strict_prefix=True,
+    ),
+    "{SSHA512}": PrefixMatch(
+        "LDAP {SSHA512}",
+        1711,
+        "LDAP Salted SHA512",
+        pattern=r"^\{SSHA512\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_min_bytes=65,
+        strict_prefix=True,
+    ),
+    "{MD5}": PrefixMatch(
+        "LDAP {MD5}",
+        None,
+        "LDAP MD5",
+        pattern=r"^\{MD5\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_exact_bytes=16,
+        strict_prefix=True,
+    ),
+    "{SMD5}": PrefixMatch(
+        "LDAP {SMD5}",
+        None,
+        "LDAP Salted MD5",
+        pattern=r"^\{SMD5\}[A-Za-z0-9+/=]+$",
+        case_sensitive=False,
+        base64_min_bytes=17,
+        strict_prefix=True,
+    ),
+    # Databases (non-strict prefixes: fall through if structure doesn't match)
+    "*": PrefixMatch(
+        "MySQL 4.1/MySQL 5",
+        300,
+        "MySQL 4.1+",
+        pattern=r"^\*[0-9A-Fa-f]{40}$",
+        case_sensitive=True,
+        strict_prefix=False,
+    ),
+    "md5": PrefixMatch(
+        "PostgreSQL MD5",
+        12,
+        "PostgreSQL md5(pass+user)",
+        pattern=r"^md5[0-9a-fA-F]{32}$",
+        case_sensitive=True,
+        strict_prefix=False,
+    ),
 }
 
 
@@ -218,7 +592,8 @@ def percent(x: float) -> float:
 def is_valid_hash_line(line: str) -> bool:
     """Filter out invalid hash lines from input."""
     s = line.strip()
-    if len(s) < 8:  # Allow shorter hashes like CRC32
+    min_len = 3 if s.startswith("$") else 8
+    if len(s) < min_len:
         return False
     if any(word in s.lower() for word in ["hashes", "analysis", "hash:", "(cd", "---"]):
         return False
@@ -243,17 +618,60 @@ def get_similar_candidates(
     return [c for c in candidates if c["score"] >= threshold]
 
 
+def _looks_like_hash(token: str) -> bool:
+    """Heuristically check if a token looks like a hash rather than a username or plain salt."""
+    if not token:
+        return False
+    if token.startswith(("$", "{")):
+        return True
+    if re.fullmatch(r"\*[0-9a-fA-F]{40}", token) or re.fullmatch(
+        r"md5[0-9a-fA-F]{32}", token
+    ):
+        return True
+    if is_hex_string(token) and len(token) in STANDARD_HEX_HASH_LENGTHS:
+        return True
+    if is_valid_base64_not_hex(token):
+        decoded = try_base64_decode(token)
+        if decoded is not None and len(decoded) >= 16:
+            return True
+    return False
+
+
+def parse_hash_input(line: str) -> ParsedInput:
+    """Parse input line into (hash_part, salt_part, username), handling user:hash and hash:salt."""
+    s = line.strip()
+    if not s:
+        return ParsedInput("", "", "")
+    if s.startswith(("$", "{")):
+        return ParsedInput(s, "", "")
+    parts = s.split(":")
+    if len(parts) != 2:
+        return ParsedInput(s, "", "")
+
+    left, right = parts
+    if not left or not right:
+        if not left and _looks_like_hash(right):
+            return ParsedInput(right, "", "")
+        return ParsedInput(s, "", "")
+
+    left_is_hash = _looks_like_hash(left)
+    right_is_hash = _looks_like_hash(right)
+
+    if left_is_hash and not right_is_hash:
+        return ParsedInput(left, right, "")
+    if not left_is_hash and right_is_hash:
+        return ParsedInput(right, "", left)
+    if left_is_hash and right_is_hash:
+        if right.startswith(("$", "{")) and not left.startswith(("$", "{")):
+            return ParsedInput(right, "", left)
+        return ParsedInput(left, right, "")
+    return ParsedInput(s, "", "")
+
+
 def split_hash_salt(line: str) -> Tuple[str, str]:
-    """Split input into hash and salt components (only for simple hash:salt format)."""
-    # Don't split MCF format hashes that use $ or { delimiters
-    if line.strip().startswith("$") or line.strip().startswith("{"):
-        return line.strip(), ""
-    parts = line.strip().split(":")
-    if len(parts) == 2:
-        hash_part, salt_part = parts
-        if len(hash_part) > len(salt_part) and len(salt_part) > 0:
-            return hash_part, salt_part
-    return line.strip(), ""
+    """Split input into (hash_part, salt_part), recognizing user:hash and long-salt hash:salt."""
+    parsed = parse_hash_input(line)
+    return parsed.hash_part, parsed.salt_part
 
 
 def calculate_shannon_entropy(s: str) -> float:
@@ -294,7 +712,7 @@ def try_base64_decode(s: str) -> Optional[bytes]:
         return None
 
     try:
-        decoded = base64.b64decode(data)
+        decoded = base64.b64decode(data, validate=True)
         if len(decoded) > 0:
             return decoded
     except Exception:
@@ -317,39 +735,96 @@ def has_hex_invalid_chars(s: str) -> bool:
 # ============================================================================
 def check_known_prefix(hash_str: str) -> Optional[Dict[str, Any]]:
     """
-    Check if hash starts with a known prefix.
-    Returns a high-scoring result dict if matched, None otherwise.
-    This OVERRIDES all other detection logic.
+    Check if hash starts with a known prefix and validate its full structure.
+    Checks case-sensitive rules (longest first) before case-insensitive rules (longest first).
+    Returns a high-scoring result dict if valid, a malformed warning dict if a strict
+    prefix has invalid/truncated structure, or None if no prefix matches.
     """
     s = hash_str.strip()
+    if not s:
+        return None
 
-    # Sort prefixes by length (longest first) to match most specific
-    sorted_prefixes = sorted(KNOWN_PREFIXES.keys(), key=len, reverse=True)
+    cs_rules = sorted(
+        ((p, m) for p, m in KNOWN_PREFIXES.items() if m.case_sensitive),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    ci_rules = sorted(
+        ((p, m) for p, m in KNOWN_PREFIXES.items() if not m.case_sensitive),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
 
-    for prefix in sorted_prefixes:
-        # Case-insensitive for LDAP-style, case-sensitive for $-style
-        if prefix.startswith("{"):
-            if s.upper().startswith(prefix.upper()):
-                match = KNOWN_PREFIXES[prefix]
-                return {
-                    "name": match.name,
-                    "score": PREFIX_MATCH_BONUS,
-                    "probability_pct": 95.24,
-                    "details": [f"Prefix '{prefix}' match: +{PREFIX_MATCH_BONUS}"],
-                    "notes": match.notes,
-                    "hashcat_mode": match.hashcat_mode,
-                }
-        else:
-            if s.startswith(prefix):
-                match = KNOWN_PREFIXES[prefix]
-                return {
-                    "name": match.name,
-                    "score": PREFIX_MATCH_BONUS,
-                    "probability_pct": 95.24,
-                    "details": [f"Prefix '{prefix}' match: +{PREFIX_MATCH_BONUS}"],
-                    "notes": match.notes,
-                    "hashcat_mode": match.hashcat_mode,
-                }
+    for prefix, match in cs_rules + ci_rules:
+        matched = (
+            s.startswith(prefix)
+            if match.case_sensitive
+            else s.upper().startswith(prefix.upper())
+        )
+        if not matched:
+            continue
+
+        valid = True
+        reason = ""
+
+        if match.pattern:
+            flags = re.IGNORECASE if not match.case_sensitive else 0
+            if not re.fullmatch(match.pattern, s, flags):
+                valid = False
+                reason = "format does not match expected hash structure"
+
+        if valid and (
+            match.base64_exact_bytes is not None or match.base64_min_bytes is not None
+        ):
+            decoded = try_base64_decode(s)
+            if decoded is None:
+                valid = False
+                reason = "invalid Base64 payload"
+            elif (
+                match.base64_exact_bytes is not None
+                and len(decoded) != match.base64_exact_bytes
+            ):
+                valid = False
+                reason = f"expected {match.base64_exact_bytes} decoded bytes, got {len(decoded)}"
+            elif (
+                match.base64_min_bytes is not None
+                and len(decoded) < match.base64_min_bytes
+            ):
+                valid = False
+                reason = f"expected at least {match.base64_min_bytes} decoded bytes, got {len(decoded)}"
+
+        if valid:
+            return {
+                "name": match.name,
+                "score": PREFIX_MATCH_BONUS,
+                "probability_pct": 95.24,
+                "details": [
+                    f"Prefix '{prefix}' + structure validated: +{PREFIX_MATCH_BONUS}"
+                ],
+                "notes": match.notes,
+                "hashcat_mode": match.hashcat_mode,
+                "malformed": False,
+            }
+
+        if not match.strict_prefix:
+            continue
+
+        hint = (
+            " (if passing '$' in shell, wrap hash in single quotes '...')"
+            if "$" in prefix
+            else ""
+        )
+        return {
+            "name": f"{match.name} [Invalid/Truncated]",
+            "score": 0.0,
+            "probability_pct": 0.0,
+            "details": [
+                f"Prefix '{prefix}' matched, but structure validation failed: {reason}"
+            ],
+            "notes": f"WARNING: Truncated or malformed {match.name} hash{hint}.",
+            "hashcat_mode": None,
+            "malformed": True,
+        }
 
     return None
 
@@ -428,7 +903,10 @@ class ScoringEngine:
     def __init__(self, input_string: str):
         """Initialize engine with input hash string."""
         self.original_input: str = input_string.strip()
-        self.hash_part, self.salt_part = split_hash_salt(self.original_input)
+        parsed = parse_hash_input(self.original_input)
+        self.hash_part: str = parsed.hash_part
+        self.salt_part: str = parsed.salt_part
+        self.username: str = parsed.username
         self._entropy: float = calculate_shannon_entropy(self.hash_part)
         self._is_hex: bool = is_hex_string(self.hash_part)
         self._has_invalid_hex: bool = has_hex_invalid_chars(self.hash_part)
@@ -538,13 +1016,26 @@ class ScoringEngine:
         # ================================================================
         pattern = sig.get("pattern", "")
         if pattern:
+            target = (
+                self.hash_part
+                if (self.salt_part or self.username)
+                else self.original_input
+            )
+            pattern_matched = False
             try:
-                if re.fullmatch(pattern, self.original_input, re.IGNORECASE):
+                if re.fullmatch(pattern, target, re.IGNORECASE):
+                    pattern_matched = True
                     bonus = sig.get("weight", 100) * PATTERN_MATCH_MULTIPLIER
                     score += bonus
                     details.append(f"Pattern match: +{bonus:.1f}")
             except re.error:
                 pass
+            if not sig_lengths and not pattern_matched:
+                return (
+                    0.0,
+                    ["Pattern-only signature did not match"],
+                    True,
+                )
 
         # ================================================================
         # Charset match bonus (if passed validation)
@@ -556,11 +1047,14 @@ class ScoringEngine:
                 score += bonus
                 details.append(f"Charset '{charset}': +{bonus:.1f}")
 
+        if score <= 0:
+            return 0.0, details, False
+
         # ================================================================
         # Priority bonus
         # ================================================================
         priority = sig.get("priority", 50)
-        priority_bonus = (priority - 50) * 0.3
+        priority_bonus = (priority - 50) * PRIORITY_BONUS_MULTIPLIER
         score += priority_bonus
         if abs(priority_bonus) > 0.1:
             details.append(f"Priority ({priority}): {priority_bonus:+.1f}")
@@ -574,31 +1068,59 @@ class ScoringEngine:
         # ================================================================
         # Salt handling
         # ================================================================
-        if self.salt_part:
+        if score > 0:
             salt_pos = sig.get("salt_position", "none")
-            if salt_pos != "none":
-                score *= 1.2
-                details.append("Salt detected: ×1.2")
+            requires_external_salt = salt_pos == "external" or (
+                "$salt" in sig_name_lower and salt_pos != "internal"
+            )
+
+            if self.salt_part:
+                if salt_pos == "external":
+                    score *= EXTERNAL_SALT_BONUS_MULTIPLIER
+                    details.append(
+                        f"External salt detected: ×{EXTERNAL_SALT_BONUS_MULTIPLIER}"
+                    )
+                elif salt_pos == "internal":
+                    score *= 0.7
+                    details.append("Internal-salt format with external salt: ×0.7")
+                else:
+                    score *= UNEXPECTED_SALT_PENALTY
+                    details.append(f"Salt unexpected: ×{UNEXPECTED_SALT_PENALTY}")
             else:
-                score *= 0.5
-                details.append("Salt unexpected: ×0.5")
+                if requires_external_salt:
+                    score *= MISSING_EXTERNAL_SALT_PENALTY
+                    details.append(
+                        f"Requires external salt (none provided): ×{MISSING_EXTERNAL_SALT_PENALTY}"
+                    )
 
         return max(score, 0.0), details, False
 
     def _apply_ntlm_heuristics(self, sig: Dict, details: List[str]) -> float:
-        """Apply NTLM vs MD5 heuristics based on character patterns."""
-        bonus = 0.0
-        s = self.hash_part.lower()
-        sig_name = sig.get("name", "").lower()
+        """Apply NTLM vs MD5 vs LM heuristics strictly for 32-hex raw hashes."""
+        if not (self._hash_length == 32 and self._is_hex):
+            return 0.0
 
-        if "ntlm" in sig_name:
-            if not re.search(r"(.)\1{3,}", s):
-                bonus += 3
-                details.append("NTLM hint: +3")
-        elif "md5" in sig_name and "ntlm" not in sig_name:
-            if re.search(r"(.)\1{4,}", s):
-                bonus -= 4
-                details.append("MD5 less likely (repetition): -4")
+        bonus = 0.0
+        sig_name = sig.get("name", "").strip().lower()
+        s_lower = self.hash_part.lower()
+
+        if sig_name == "ntlm":
+            # Pure uppercase hex (e.g. Mimikatz/Pwdump) is slightly more characteristic of NTLM
+            if self.hash_part.isupper() and any(
+                "A" <= ch <= "F" for ch in self.hash_part
+            ):
+                bonus += 5.0
+                details.append("NTLM uppercase hex hint: +5.0")
+        elif sig_name == "lm":
+            # Empty LM half or repeated 16-char halves (e.g. aad3b435b51404ee...)
+            if s_lower[:16] == s_lower[16:] or "aad3b435b51404ee" in s_lower:
+                bonus += 15.0
+                details.append("LM pattern hint: +15.0")
+        elif sig_name == "md5":
+            if re.search(r"(.)\1{4,}", s_lower):
+                bonus -= 4.0
+                details.append("MD5 less likely (repetition): -4.0")
+
         return bonus
 
     @property
@@ -624,11 +1146,18 @@ def detect_hash(
     3. LAYER 3+4: Score against signatures with entropy/length/charset checks
     """
     s = input_str.strip()
+    parsed = parse_hash_input(s)
+    if parsed.username:
+        layer1_input = parsed.hash_part
+        layer2_input = parsed.hash_part
+    else:
+        layer1_input = parsed.hash_part if not parsed.salt_part else s
+        layer2_input = parsed.hash_part
 
     # ================================================================
     # LAYER 1: Known prefix check (highest priority)
     # ================================================================
-    prefix_result = check_known_prefix(s)
+    prefix_result = check_known_prefix(layer1_input)
     if prefix_result:
         # Return prefix match as the definitive answer
         return [prefix_result]
@@ -636,7 +1165,7 @@ def detect_hash(
     # ================================================================
     # LAYER 2: Base64 binary analysis
     # ================================================================
-    base64_result = analyze_base64_content(s)
+    base64_result = analyze_base64_content(layer2_input)
     candidates = []
     if base64_result:
         candidates.append(base64_result)
@@ -703,6 +1232,7 @@ def detect_hash(
                 "details": cand.get("details", []),
                 "notes": cand.get("notes", ""),
                 "hashcat_mode": cand.get("hashcat_mode"),
+                "malformed": cand.get("malformed", False),
             }
         )
 
@@ -744,15 +1274,67 @@ def load_signatures() -> List[Dict[str, Any]]:
 
 
 # ------------------ Output & Helpers ------------------
+@lru_cache(maxsize=1)
+def find_rockyou_wordlist() -> str:
+    """
+    Locate an unpacked rockyou.txt wordlist on the system.
+    Checks standard paths first, then fast plocate/locate with a short timeout.
+    Never selects compressed (.gz/.tar.gz) archives or runs os.walk('/').
+    Falls back to '/path/to/wordlist.txt' if not found.
+    """
+    candidate_paths = list(ROCKYOU_COMMON_PATHS) + [
+        os.path.expanduser("~/wordlists/rockyou.txt"),
+        os.path.expanduser("~/rockyou.txt"),
+        os.path.join(SCRIPT_DIR, "rockyou.txt"),
+    ]
+    for path in candidate_paths:
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            return path
+
+    for cmd_name in ("plocate", "locate"):
+        exe = shutil.which(cmd_name)
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe, "-l", "10", "-b", "rockyou.txt"],
+                capture_output=True,
+                text=True,
+                timeout=LOCATE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    cand = line.strip()
+                    if (
+                        cand
+                        and os.path.basename(cand) == "rockyou.txt"
+                        and os.path.isfile(cand)
+                        and os.access(cand, os.R_OK)
+                    ):
+                        return cand
+        except (subprocess.SubprocessError, OSError):
+            continue
+
+    return ROCKYOU_FALLBACK_PATH
+
+
 def gen_hashcat_cmd(hash_str: str, best_candidate: Dict) -> str:
-    """Generate a sample hashcat command."""
+    """Generate a sample hashcat command with auto-detected wordlist and safe quoting."""
+    if best_candidate.get("malformed"):
+        return f"# Invalid or truncated hash for {best_candidate['name']}. Cannot generate hashcat command."
     mode = best_candidate.get("hashcat_mode")
     if mode is None:
         return f"# No certain hashcat mode for {best_candidate['name']}. Please verify manually."
-    return f"hashcat -m {mode} -a 0 {shlex.quote(hash_str)} /path/to/wordlist.txt"
+
+    parsed = parse_hash_input(hash_str)
+    # Strip username for user:hash inputs, preserve hash:salt and multi-colon hashes
+    cmd_hash = parsed.hash_part if parsed.username else hash_str.strip()
+    wordlist = find_rockyou_wordlist()
+    return f"hashcat -m {mode} -a 0 {shlex.quote(cmd_hash)} {shlex.quote(wordlist)}"
 
 
-HELP_TEXT = """hashmap v7.1 — Smart Hash Identifier + Hashcat Helper
+HELP_TEXT = """hashmap v7.2 — Smart Hash Identifier + Hashcat Helper
 
 Smart Scoring Engine v2 Features:
   * Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)
@@ -785,7 +1367,7 @@ def print_help_and_exit(parser: argparse.ArgumentParser) -> None:
     """Display help message and exit."""
     if RICH_AVAILABLE:
         help_markup = (
-            "[bold]hashmap v7.1 — Smart Hash Identifier + Hashcat Helper[/bold]\n\n"
+            "[bold]hashmap v7.2 — Smart Hash Identifier + Hashcat Helper[/bold]\n\n"
             "[bold yellow]Smart Scoring Engine v2 Features[/bold yellow]\n"
             "  [cyan]•[/cyan] Layer 1: High-priority prefix matching for MCF/LDAP (+500 bonus)\n"
             "  [cyan]•[/cyan] Layer 2: Base64 binary analysis (decoded byte length detection)\n"
@@ -811,7 +1393,7 @@ def print_help_and_exit(parser: argparse.ArgumentParser) -> None:
         console.print(
             Panel(
                 help_markup,
-                title="[bold cyan]hashmap v7.1 — Help[/bold cyan]",
+                title="[bold cyan]hashmap v7.2 — Help[/bold cyan]",
                 expand=False,
                 border_style="cyan",
                 padding=(1, 2),
@@ -830,7 +1412,13 @@ def pretty_print_results(
         console.print(f"[yellow]Could not identify hash: {hash_str}[/yellow]")
         return
 
+    has_malformed = any(c.get("malformed") for c in candidates)
+
     if RICH_AVAILABLE:
+        if has_malformed:
+            console.print(
+                "[yellow]WARNING: Input appears to be truncated or malformed.[/yellow]"
+            )
         title = (
             f"[bold]Analysis for: [white]"
             f"{hash_str if len(hash_str) < 80 else hash_str[:77] + '...'}[/white][/bold]"
@@ -850,7 +1438,7 @@ def pretty_print_results(
                 if c.get("hashcat_mode") is not None
                 else "N/A"
             )
-            score = f"{c['score']:.1f}"
+            score = "INVALID" if c.get("malformed") else f"{c['score']:.1f}"
             row_items = [str(i), c["name"], mode, score]
             if verbose:
                 row_items.append(", ".join(c["details"]))
@@ -859,13 +1447,16 @@ def pretty_print_results(
         console.print(table)
     else:
         print(f"\n--- Analysis for: {hash_str} ---")
+        if has_malformed:
+            print("WARNING: Input appears to be truncated or malformed.")
         for i, c in enumerate(candidates, 1):
             mode = (
                 f"-m {c['hashcat_mode']}"
                 if c.get("hashcat_mode") is not None
                 else "N/A"
             )
-            print(f"{i}. {c['name']} (Score: {c['score']:.1f})")
+            score_display = "INVALID" if c.get("malformed") else f"{c['score']:.1f}"
+            print(f"{i}. {c['name']} (Score: {score_display})")
             print(f"   Mode: {mode} | Notes: {c['notes']}")
         print("-" * (22 + len(hash_str)))
 
@@ -874,7 +1465,7 @@ def pretty_print_results(
 def main() -> None:
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
-        description="hashmap v7.1 — Smart Hash Identifier", add_help=False
+        description="hashmap v7.2 — Smart Hash Identifier", add_help=False
     )
     parser.add_argument("hashes", nargs="*", help="One or more hashes to identify")
     parser.add_argument("-f", "--file", help="File with one hash per line")
@@ -979,14 +1570,15 @@ def main() -> None:
         if args.json:
             results_json[hash_str] = final_candidates
         elif args.hashcat_only:
-            print(best_candidate.get("hashcat_mode", "N/A"))
+            mode_val = best_candidate.get("hashcat_mode")
+            print(mode_val if mode_val is not None else "N/A")
         elif args.cmd:
             print(gen_hashcat_cmd(hash_str, best_candidate))
         else:
             pretty_print_results(hash_str, final_candidates, args.verbose)
 
     if args.json:
-        console.print(json.dumps(results_json, indent=2, ensure_ascii=False))
+        print(json.dumps(results_json, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
